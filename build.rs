@@ -1319,16 +1319,23 @@ fn compilation_target_allowed(host: &str, target: &str) -> bool {
         return true;
     }
 
-    // Allow cross-compilation from x86_64 to i686, as it is a simple
-    // -m32 switch in GMP compilation; unless MinGW is in use, where
-    // cross compilation from 64-bit to 32-bit has issues.
-    let (machine_x86_64, machine_i686) = ("x86_64", "i686");
-    if host.starts_with(machine_x86_64)
-        && target.starts_with(machine_i686)
-        && host[machine_x86_64.len()..] == target[machine_i686.len()..]
-        && !target.contains("-windows-gnu")
-    {
-        return true;
+    // 64- to 32-bit cross compilation on MinGW has issues.
+    if target.contains("-windows-gnu") {
+        return false;
+    }
+
+    // Allow cross compiling less featured x86 targets on more
+    // featured x86 hosts, as this is a simple `-m32` or `-march`
+    // switch in GMP compilation.
+    let allowed_cross = [("x86_64", "i586"), ("x86_64", "i686"), ("i686", "i586")];
+
+    for (host_arch, target_arch) in allowed_cross {
+        if host.starts_with(host_arch)
+            && target.starts_with(target_arch)
+            && host[host_arch.len()..] == target[target_arch.len()..]
+        {
+            return true;
+        }
     }
 
     false
