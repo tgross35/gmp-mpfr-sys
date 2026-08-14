@@ -1139,7 +1139,7 @@ impl Environment {
     }
 
     fn host_cc(&self) -> &OsStr {
-        self.host_cc.as_deref().unwrap_or(OsStr::new("gcc"))
+        self.host_cc.as_deref().unwrap_or(OsStr::new("cc"))
     }
 
     fn add_c_vars_to_cmd(&self, cmd: &mut Command) {
