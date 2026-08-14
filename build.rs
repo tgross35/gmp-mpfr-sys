@@ -74,7 +74,7 @@ struct Environment {
 fn main() {
     let rustc = cargo_env("RUSTC");
 
-    let cc = env::var_os("CC");
+    let cc = get_env_os("CC");
     let cc_cache_dir = cc.as_ref().map(|cc| {
         let mut dir = OsString::from("CC-");
         dir.push(cc);
@@ -82,7 +82,7 @@ fn main() {
     });
     let c_compiler = cc.unwrap_or_else(|| "gcc".into());
 
-    let cflags = env::var_os("CFLAGS");
+    let cflags = get_env_os("CFLAGS");
     let cflags_cache_dir = cflags.as_ref().map(|cflags| {
         #[allow(deprecated)]
         {
@@ -128,8 +128,7 @@ fn main() {
 
     let (version_prefix, version_patch) = get_version();
 
-    println!("cargo:rerun-if-env-changed=GMP_MPFR_SYS_CACHE");
-    let cache_dir = match env::var_os("GMP_MPFR_SYS_CACHE") {
+    let cache_dir = match get_env_os("GMP_MPFR_SYS_CACHE") {
         Some(ref c) if c.is_empty() || c == "_" => None,
         Some(c) => Some(PathBuf::from(c)),
         None => system_cache_dir().map(|c| c.join("gmp-mpfr-sys")),
@@ -1000,12 +999,12 @@ fn write_link_info(env: &Environment, feature_mpfr: bool, feature_mpc: bool) {
     println!("cargo:include_dir={include_str}");
     println!("cargo:rustc-link-search=native={lib_str}");
 
-    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let target_env = get_env_os("CARGO_CFG_TARGET_ENV").unwrap_or_default();
     if target_env == "musl" && env.use_system_libs {
         println!("cargo:rustc-link-search=/usr/lib");
     }
 
-    let target_features = env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
+    let target_features = get_env("CARGO_CFG_TARGET_FEATURE").unwrap_or_default();
     let using_static_musl = target_env == "musl" && target_features.contains("crt-static");
     let use_static = using_static_musl || !env.use_system_libs;
     let maybe_static = if use_static { "static=" } else { "" };
@@ -1073,7 +1072,25 @@ fn cargo_env(name: &str) -> OsString {
 }
 
 fn there_is_env(name: &str) -> bool {
-    env::var_os(name).is_some()
+    get_env_os(name).is_some()
+}
+
+/// Get a variable and tell Cargo that we used it, erroring on invalid UTF-8.
+fn get_env(name: &str) -> Option<String> {
+    println!("cargo:rerun-if-env-changed={name}");
+    match env::var(name) {
+        Ok(s) => Some(s),
+        Err(env::VarError::NotUnicode(_)) => {
+            panic!("environment variable {name} has non-unicode value")
+        }
+        Err(env::VarError::NotPresent) => None,
+    }
+}
+
+/// Get a variable and tell Cargo that we used it.
+fn get_env_os(name: &str) -> Option<OsString> {
+    println!("cargo:rerun-if-env-changed={name}");
+    env::var_os(name)
 }
 
 fn check_for_msvc(env: &Environment) {
@@ -1297,17 +1314,17 @@ fn system_cache_dir() -> Option<PathBuf> {
     }
     #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        env::var_os("HOME")
+        get_env_os("HOME")
             .filter(|x| !x.is_empty())
             .map(|x| AsRef::<Path>::as_ref(&x).join("Library").join("Caches"))
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "ios")))]
     {
-        env::var_os("XDG_CACHE_HOME")
+        get_env_os("XDG_CACHE_HOME")
             .filter(|x| !x.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
-                env::var_os("HOME")
+                get_env_os("HOME")
                     .filter(|x| !x.is_empty())
                     .map(|x| AsRef::<Path>::as_ref(&x).join(".cache"))
             })
