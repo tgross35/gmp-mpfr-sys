@@ -75,31 +75,14 @@ fn main() {
     let rustc = cargo_env("RUSTC");
 
     let cc = get_env_os("CC");
-    let cc_cache_dir = cc.as_ref().map(|cc| {
-        let mut dir = OsString::from("CC-");
-        dir.push(cc);
-        dir
-    });
-    let c_compiler = cc.unwrap_or_else(|| "gcc".into());
-
     let cflags = get_env_os("CFLAGS");
-    let cflags_cache_dir = cflags.as_ref().map(|cflags| {
-        #[allow(deprecated)]
-        {
-            use std::hash::{Hash, Hasher, SipHasher};
-            let mut hasher = SipHasher::new();
-            cflags.hash(&mut hasher);
-            let hash = hasher.finish();
-            OsString::from(format!("CFLAGS-{hash:016X}"))
-        }
-    });
-
     let host = cargo_env("HOST")
         .into_string()
         .expect("env var HOST having sensible characters");
     let raw_target = cargo_env("TARGET")
         .into_string()
         .expect("env var TARGET having sensible characters");
+
     let force_cross = there_is_env("CARGO_FEATURE_FORCE_CROSS");
     if !force_cross && !compilation_target_allowed(&host, &raw_target) {
         panic!(
@@ -127,24 +110,8 @@ fn main() {
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));
 
     let (version_prefix, version_patch) = get_version();
-
-    let cache_dir = match get_env_os("GMP_MPFR_SYS_CACHE") {
-        Some(ref c) if c.is_empty() || c == "_" => None,
-        Some(c) => Some(PathBuf::from(c)),
-        None => system_cache_dir().map(|c| c.join("gmp-mpfr-sys")),
-    };
-    let cache_target = cross_target.as_ref().unwrap_or(&host);
-    let cache_dir = cache_dir
-        .map(|cache| cache.join(&version_prefix))
-        .map(|cache| cache.join(cache_target))
-        .map(|cache| match cc_cache_dir {
-            Some(dir) => cache.join(dir),
-            None => cache,
-        })
-        .map(|cache| match cflags_cache_dir {
-            Some(dir) => cache.join(dir),
-            None => cache,
-        });
+    let cache_dir = cache_dir(&cc, cflags, &host, cross_target.as_deref(), &version_prefix);
+    let c_compiler = cc.unwrap_or_else(|| "gcc".into());
 
     let use_system_libs = there_is_env("CARGO_FEATURE_USE_SYSTEM_LIBS");
     if use_system_libs {
@@ -181,6 +148,48 @@ fn main() {
     } else {
         compile_libs(&env);
     }
+}
+
+fn cache_dir(
+    cc: &Option<OsString>,
+    cflags: Option<OsString>,
+    host: &str,
+    cross_target: Option<&str>,
+    version_prefix: &str,
+) -> Option<PathBuf> {
+    let cc_cache_dir = cc.as_ref().map(|cc| {
+        let mut dir = OsString::from("CC-");
+        dir.push(cc);
+        dir
+    });
+    let cflags_cache_dir = cflags.as_ref().map(|cflags| {
+        #[allow(deprecated)]
+        {
+            use std::hash::{Hash, Hasher, SipHasher};
+            let mut hasher = SipHasher::new();
+            cflags.hash(&mut hasher);
+            let hash = hasher.finish();
+            OsString::from(format!("CFLAGS-{hash:016X}"))
+        }
+    });
+    let cache_dir = match get_env_os("GMP_MPFR_SYS_CACHE") {
+        Some(ref c) if c.is_empty() || c == "_" => None,
+        Some(c) => Some(PathBuf::from(c)),
+        None => system_cache_dir().map(|c| c.join("gmp-mpfr-sys")),
+    };
+    let cache_target = cross_target.as_ref().unwrap_or(&host);
+    let cache_dir = cache_dir
+        .map(|cache| cache.join(version_prefix))
+        .map(|cache| cache.join(cache_target))
+        .map(|cache| match cc_cache_dir {
+            Some(dir) => cache.join(dir),
+            None => cache,
+        })
+        .map(|cache| match cflags_cache_dir {
+            Some(dir) => cache.join(dir),
+            None => cache,
+        });
+    cache_dir
 }
 
 fn check_system_libs(env: &Environment) {
