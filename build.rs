@@ -27,7 +27,7 @@
 
 use std::cmp::Ordering;
 use std::env;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Result as IoResult, Write};
@@ -54,18 +54,29 @@ enum TargetEnv {
 }
 
 struct Environment {
-    rustc: OsString,
-    c_compiler: OsString,
+    // Target
     target_env: TargetEnv,
     cross_target: Option<String>,
-    c_no_tests: bool,
+
+    // Build environment
+    rustc: OsString,
+    host_cc: OsString,
+    target_cc: OsString,
+    target_cflags: OsString,
+    target_ar: OsString,
+    target_ld: Option<OsString>,
+    jobs: OsString,
+
+    // Paths
     src_dir: PathBuf,
     out_dir: PathBuf,
     lib_dir: PathBuf,
     include_dir: PathBuf,
     build_dir: PathBuf,
     cache_dir: Option<PathBuf>,
-    jobs: OsString,
+
+    // Config
+    c_no_tests: bool,
     version_prefix: String,
     version_patch: Option<u64>,
     use_system_libs: bool,
@@ -73,15 +84,26 @@ struct Environment {
 
 fn main() {
     let rustc = cargo_env("RUSTC");
-
-    let cc = get_env_os("CC");
-    let cflags = get_env_os("CFLAGS");
     let host = cargo_env("HOST")
         .into_string()
         .expect("env var HOST having sensible characters");
     let target = cargo_env("TARGET")
         .into_string()
         .expect("env var TARGET having sensible characters");
+
+    let mut target_cc_build = cc::Build::new();
+    target_cc_build.extra_warnings(false);
+    let mut host_cc_build = target_cc_build.clone();
+    host_cc_build.target(&host);
+
+    let target_cc_tool = target_cc_build.get_compiler();
+    let target_ar_tool = target_cc_build.get_archiver();
+    let target_cc = target_cc_tool.path().as_os_str().to_owned();
+    let target_cflags = target_cc_tool.cflags_env();
+    let target_ar = target_ar_tool.get_program().to_owned();
+
+    let host_compiler = host_cc_build.get_compiler();
+    let host_cc = host_compiler.path().as_os_str().to_owned();
 
     let force_cross = there_is_env("CARGO_FEATURE_FORCE_CROSS");
     if !force_cross && !compilation_target_allowed(&host, &target) {
@@ -106,8 +128,13 @@ fn main() {
     let out_dir = PathBuf::from(cargo_env("OUT_DIR"));
 
     let (version_prefix, version_patch) = get_version();
-    let cache_dir = cache_dir(&cc, cflags, &host, cross_target.as_deref(), &version_prefix);
-    let c_compiler = cc.unwrap_or_else(|| "gcc".into());
+    let cache_dir = cache_dir(
+        &target_cc,
+        &target_cflags,
+        &host,
+        cross_target.as_deref(),
+        &version_prefix,
+    );
 
     let use_system_libs = there_is_env("CARGO_FEATURE_USE_SYSTEM_LIBS");
     if use_system_libs {
@@ -120,18 +147,25 @@ fn main() {
         }
     }
     let env = Environment {
-        rustc,
-        c_compiler,
         target_env,
         cross_target,
-        c_no_tests,
+
+        rustc,
+        host_cc,
+        target_cc,
+        target_cflags,
+        target_ar,
+        target_ld: get_env_os("RUSTC_LINKER"),
+        jobs: cargo_env("NUM_JOBS"),
+
         src_dir,
         out_dir: out_dir.clone(),
         lib_dir: out_dir.join("lib"),
         include_dir: out_dir.join("include"),
         build_dir: out_dir.join("build"),
         cache_dir,
-        jobs: cargo_env("NUM_JOBS"),
+
+        c_no_tests,
         version_prefix,
         version_patch,
         use_system_libs,
@@ -149,27 +183,22 @@ fn main() {
 }
 
 fn cache_dir(
-    cc: &Option<OsString>,
-    cflags: Option<OsString>,
+    cc: &OsStr,
+    cflags: &OsStr,
     host: &str,
     cross_target: Option<&str>,
     version_prefix: &str,
 ) -> Option<PathBuf> {
-    let cc_cache_dir = cc.as_ref().map(|cc| {
-        let mut dir = OsString::from("CC-");
-        dir.push(cc);
-        dir
-    });
-    let cflags_cache_dir = cflags.as_ref().map(|cflags| {
-        #[allow(deprecated)]
-        {
-            use std::hash::{Hash, Hasher, SipHasher};
-            let mut hasher = SipHasher::new();
-            cflags.hash(&mut hasher);
-            let hash = hasher.finish();
-            OsString::from(format!("CFLAGS-{hash:016X}"))
-        }
-    });
+    let mut cc_cache_dir = OsString::from("CC-");
+    cc_cache_dir.push(cc);
+    #[allow(deprecated)]
+    let cflags_cache_dir = {
+        use std::hash::{Hash, Hasher, SipHasher};
+        let mut hasher = SipHasher::new();
+        cflags.hash(&mut hasher);
+        let hash = hasher.finish();
+        OsString::from(format!("CFLAGS-{hash:016X}"))
+    };
     let cache_dir = match get_env_os("GMP_MPFR_SYS_CACHE") {
         Some(ref c) if c.is_empty() || c == "_" => None,
         Some(c) => Some(PathBuf::from(c)),
@@ -179,14 +208,8 @@ fn cache_dir(
     let cache_dir = cache_dir
         .map(|cache| cache.join(version_prefix))
         .map(|cache| cache.join(cache_target))
-        .map(|cache| match cc_cache_dir {
-            Some(dir) => cache.join(dir),
-            None => cache,
-        })
-        .map(|cache| match cflags_cache_dir {
-            Some(dir) => cache.join(dir),
-            None => cache,
-        });
+        .map(|cache| cache.join(cc_cache_dir))
+        .map(|cache| cache.join(cflags_cache_dir));
     cache_dir
 }
 
@@ -200,7 +223,7 @@ fn check_system_libs(env: &Environment) {
     println!("$ #Check for system GMP");
     create_file_or_panic(&try_dir.join("system_gmp.c"), SYSTEM_GMP_C);
 
-    let mut cmd = Command::new(&env.c_compiler);
+    let mut cmd = Command::new(&env.host_cc);
     cmd.current_dir(&try_dir)
         .args(["-fPIC", "system_gmp.c", "-lgmp", "-o", "system_gmp.exe"]);
     execute(cmd);
@@ -222,7 +245,7 @@ fn check_system_libs(env: &Environment) {
         println!("$ #Check for system MPFR");
         create_file_or_panic(&try_dir.join("system_mpfr.c"), SYSTEM_MPFR_C);
 
-        cmd = Command::new(&env.c_compiler);
+        cmd = Command::new(&env.host_cc);
         cmd.current_dir(&try_dir).args([
             "-fPIC",
             "system_mpfr.c",
@@ -248,7 +271,7 @@ fn check_system_libs(env: &Environment) {
         println!("$ #Check for system MPC");
         create_file_or_panic(&try_dir.join("system_mpc.c"), SYSTEM_MPC_C);
 
-        cmd = Command::new(&env.c_compiler);
+        cmd = Command::new(&env.host_cc);
         cmd.current_dir(&try_dir).args([
             "-fPIC",
             "system_mpc.c",
@@ -653,13 +676,16 @@ fn build_gmp(env: &Environment, lib: &Path, header: &Path) {
     let build_dir = env.build_dir.join("gmp-build");
     create_dir_or_panic(&build_dir);
     println!("$ cd {build_dir:?}");
+
     let mut conf = Command::new("../gmp-src/configure");
     conf.current_dir(&build_dir);
     conf.args(["--enable-fat", "--disable-shared", "--with-pic"]);
     if let Some(cross_target) = env.cross_target.as_ref() {
         conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
+    env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
+
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join(".libs").join("libgmp.a");
     copy_file_or_panic(&build_lib, lib);
@@ -933,11 +959,12 @@ fn build_mpfr(env: &Environment, lib: &Path, header: &Path) {
 
     // unset CC and CFLAGS since both MPFR and MPC will use CC and CFLAGS from gmp.h by default
     println!("$ unset CC CFLAGS");
-    std::env::remove_var("CC");
-    std::env::remove_var("CFLAGS");
+    env::remove_var("CC");
+    env::remove_var("CFLAGS");
 
     let mut conf = Command::new("../mpfr-src/configure");
     conf.current_dir(&build_dir);
+    env.add_c_vars_to_cmd_no_cc(&mut conf);
     conf.args([
         "--enable-thread-safe",
         "--disable-decimal-float",
@@ -950,6 +977,7 @@ fn build_mpfr(env: &Environment, lib: &Path, header: &Path) {
         conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
     execute(conf);
+
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join("src").join(".libs").join("libmpfr.a");
     copy_file_or_panic(&build_lib, lib);
@@ -969,6 +997,7 @@ fn build_mpc(env: &Environment, lib: &Path, header: &Path) {
         &env.build_dir.join("mpfr-build"),
         &build_dir.join("mpfr-build"),
     );
+
     let mut conf = Command::new("../mpc-src/configure");
     conf.current_dir(&build_dir);
     conf.args([
@@ -982,7 +1011,9 @@ fn build_mpc(env: &Environment, lib: &Path, header: &Path) {
     if let Some(cross_target) = env.cross_target.as_ref() {
         conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
+    env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
+
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join("src").join(".libs").join("libmpc.a");
     copy_file_or_panic(&build_lib, lib);
@@ -1078,6 +1109,21 @@ impl Environment {
         }
 
         remove_dir_or_panic(&try_dir);
+    }
+
+    fn add_c_vars_to_cmd(&self, cmd: &mut Command) {
+        cmd.env("CC", &self.target_cc);
+        cmd.env("CFLAGS", &self.target_cflags);
+        self.add_c_vars_to_cmd_no_cc(cmd);
+    }
+
+    /// Exclude
+    fn add_c_vars_to_cmd_no_cc(&self, cmd: &mut Command) {
+        cmd.env("CC_FOR_BUILD", &self.host_cc);
+        cmd.env("AR", &self.target_ar);
+        if let Some(target_ld) = &self.target_ld {
+            cmd.env("LD", target_ld);
+        }
     }
 }
 
