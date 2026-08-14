@@ -27,7 +27,7 @@
 
 use std::cmp::Ordering;
 use std::env;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::fs;
 use std::fs::File;
 use std::io::{BufRead, BufReader, BufWriter, Result as IoResult, Write};
@@ -646,12 +646,13 @@ fn build_gmp(env: &Environment, lib: &Path, header: &Path) {
     let build_dir = env.build_dir.join("gmp-build");
     create_dir_or_panic(&build_dir);
     println!("$ cd {build_dir:?}");
-    let mut conf = String::from("../gmp-src/configure --enable-fat --disable-shared --with-pic");
+    let mut conf = Command::new("../gmp-src/configure");
+    conf.current_dir(&build_dir);
+    conf.args(["--enable-fat", "--disable-shared", "--with-pic"]);
     if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.push_str(" --host ");
-        conf.push_str(get_actual_cross_target(cross_target));
+        conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
-    configure(&build_dir, &OsString::from(conf));
+    execute(conf);
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join(".libs").join("libgmp.a");
     copy_file_or_panic(&build_lib, lib);
@@ -928,15 +929,20 @@ fn build_mpfr(env: &Environment, lib: &Path, header: &Path) {
     std::env::remove_var("CC");
     std::env::remove_var("CFLAGS");
 
-    let mut conf = String::from(
-        "../mpfr-src/configure --enable-thread-safe --disable-decimal-float --disable-float128 \
-         --disable-shared --with-gmp-build=../gmp-build --with-pic",
-    );
+    let mut conf = Command::new("../mpfr-src/configure");
+    conf.current_dir(&build_dir);
+    conf.args([
+        "--enable-thread-safe",
+        "--disable-decimal-float",
+        "--disable-float128",
+        "--disable-shared",
+        "--with-gmp-build=../gmp-build",
+        "--with-pic",
+    ]);
     if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.push_str(" --host ");
-        conf.push_str(get_actual_cross_target(cross_target));
+        conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
-    configure(&build_dir, &OsString::from(conf));
+    execute(conf);
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join("src").join(".libs").join("libmpfr.a");
     copy_file_or_panic(&build_lib, lib);
@@ -956,18 +962,20 @@ fn build_mpc(env: &Environment, lib: &Path, header: &Path) {
         &env.build_dir.join("mpfr-build"),
         &build_dir.join("mpfr-build"),
     );
-    let mut conf = String::from(
-        "../mpc-src/configure --disable-shared \
-         --with-mpfr-include=../mpfr-src/src \
-         --with-mpfr-lib=../mpfr-build/src/.libs \
-         --with-gmp-include=../gmp-build \
-         --with-gmp-lib=../gmp-build/.libs --with-pic",
-    );
+    let mut conf = Command::new("../mpc-src/configure");
+    conf.current_dir(&build_dir);
+    conf.args([
+        "--disable-shared",
+        "--with-mpfr-include=../mpfr-src/src",
+        "--with-mpfr-lib=../mpfr-build/src/.libs",
+        "--with-gmp-include=../gmp-build",
+        "--with-gmp-lib=../gmp-build/.libs",
+        "--with-pic",
+    ]);
     if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.push_str(" --host ");
-        conf.push_str(get_actual_cross_target(cross_target));
+        conf.args(["--host", get_actual_cross_target(cross_target)]);
     }
-    configure(&build_dir, &OsString::from(conf));
+    execute(conf);
     make_and_check(env, &build_dir);
     let build_lib = build_dir.join("src").join(".libs").join("libmpc.a");
     copy_file_or_panic(&build_lib, lib);
@@ -1179,12 +1187,6 @@ fn copy_file_or_panic(src: &Path, dst: &Path) {
     copy_file(src, dst).unwrap_or_else(|_| {
         panic!("Unable to copy {src:?} -> {dst:?}");
     });
-}
-
-fn configure(build_dir: &Path, conf_line: &OsStr) {
-    let mut conf = Command::new("sh");
-    conf.current_dir(build_dir).arg("-c").arg(conf_line);
-    execute(conf);
 }
 
 fn make_and_check(env: &Environment, build_dir: &Path) {
