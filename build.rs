@@ -26,7 +26,6 @@
 #![cfg_attr(feature = "fail-on-warnings", deny(warnings))]
 
 use std::cmp::Ordering;
-use std::env;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::fs::File;
@@ -38,6 +37,7 @@ use std::os::windows::fs as windows_fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::str;
+use std::{env, io};
 
 const GMP_DIR: &str = "gmp-6.3.0-c";
 const MPFR_DIR: &str = "mpfr-4.2.2-c";
@@ -45,16 +45,19 @@ const MPC_DIR: &str = "mpc-1.4.1-c";
 const GMP_VER: (i32, i32, i32) = (6, 3, 0);
 const MPFR_VER: (i32, i32, i32) = (4, 2, 2);
 const MPC_VER: (i32, i32, i32) = (1, 4, 1);
+const DEFAULT_CC: &str = "cc";
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 enum TargetEnv {
     Mingw,
     Msvc,
     Other,
 }
 
+#[derive(Debug)]
 struct Environment {
     // Targets
+    host: String,
     target: String,
     is_cross_compile: bool,
     target_env: TargetEnv,
@@ -66,6 +69,8 @@ struct Environment {
     target_cflags: Option<OsString>,
     target_ar: Option<OsString>,
     target_ld: Option<OsString>,
+    target_runner: Option<OsString>,
+    target_runner_env_name: String,
     jobs: OsString,
 
     // Paths
@@ -95,6 +100,11 @@ fn main() {
     let target_cc = target_c_build_var(&target, "CC");
     let target_cflags = target_c_build_var(&target, "CFLAGS");
     let target_ar = target_c_build_var(&target, "AR");
+    let target_runner_env_name = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        target.to_uppercase().replace("-", "_")
+    );
+    let target_runner = get_env_os(&target_runner_env_name);
 
     let force_cross = there_is_env("CARGO_FEATURE_FORCE_CROSS");
     if !force_cross && !compilation_target_allowed(&host, &target) {
@@ -131,17 +141,8 @@ fn main() {
         &version_prefix,
     );
 
-    let use_system_libs = there_is_env("CARGO_FEATURE_USE_SYSTEM_LIBS");
-    if use_system_libs {
-        match target_env {
-            TargetEnv::Msvc => {
-                panic!("the use-system-libs feature is not supported on this target")
-            }
-            TargetEnv::Mingw => mingw_pkg_config_libdir_or_panic(),
-            _ => {}
-        }
-    }
     let env = Environment {
+        host,
         target_env,
         is_cross_compile: cross_target.is_some(),
         target,
@@ -152,20 +153,24 @@ fn main() {
         target_cflags,
         target_ar,
         target_ld: get_env_os("RUSTC_LINKER"),
+        target_runner,
+        target_runner_env_name,
         jobs: cargo_env("NUM_JOBS"),
 
         src_dir,
-        out_dir: out_dir.clone(),
         lib_dir: out_dir.join("lib"),
         include_dir: out_dir.join("include"),
         build_dir: out_dir.join("build"),
+        out_dir,
         cache_dir,
 
         c_no_tests,
         version_prefix,
         version_patch,
-        use_system_libs,
+        use_system_libs: there_is_env("CARGO_FEATURE_USE_SYSTEM_LIBS"),
     };
+
+    validate_env(&env);
 
     // make sure we have target directories
     create_dir_or_panic(&env.lib_dir);
@@ -175,6 +180,18 @@ fn main() {
         check_system_libs(&env);
     } else {
         compile_libs(&env);
+    }
+}
+
+fn validate_env(env: &Environment) {
+    if env.use_system_libs {
+        match env.target_env {
+            TargetEnv::Msvc => {
+                panic!("the use-system-libs feature is not supported on this target")
+            }
+            TargetEnv::Mingw => mingw_pkg_config_libdir_or_panic(),
+            _ => {}
+        }
     }
 }
 
@@ -358,6 +375,9 @@ fn compile_libs(env: &Environment) {
         mpfr: compile_mpfr,
         mpc: compile_mpc,
     } = need_compile(env, &gmp_ah, &mpfr_ah, &mpc_ah);
+    if compile_gmp || compile_mpfr || compile_mpc {
+        pre_build_check(env);
+    }
     if compile_gmp {
         check_for_msvc(env);
         remove_dir_or_panic(&env.build_dir);
@@ -395,6 +415,84 @@ fn compile_libs(env: &Environment) {
             .unwrap_or_else(|e| panic!("{}", e));
     }
     write_link_info(env, mpfr_ah.is_some(), mpc_ah.is_some());
+}
+
+/// The output from an invalid runner comes after spending time on a full build,
+/// and can be hidden in Make output. Do our own early build+run test to present
+/// errors in a nicer way.
+fn pre_build_check(env: &Environment) {
+    let cc = env.target_cc.as_deref().unwrap_or(OsStr::new(DEFAULT_CC));
+    let cflags = env
+        .target_cflags
+        .as_ref()
+        .map(|flags| {
+            split_shell_args(&flags).unwrap_or_else(|e| panic!("failed to split CFLAGS: {e}"))
+        })
+        .unwrap_or_default();
+    let out = env.out_dir.join("build-check");
+    let mut build = Command::new(cc);
+    build
+        .arg(env.src_dir.join("src/build-check.c"))
+        .args(cflags)
+        .arg("-o")
+        .arg(&out);
+    println!("$ {build:?}");
+    let status = build
+        .status()
+        .unwrap_or_else(|e| panic!("Failed to launch a C compiler: {e}. Consider setting CC."));
+    if !status.success() {
+        if env.is_cross_compile && env.target_cc.is_none() {
+            panic!(
+                "Test C build failed with status {status}. This is a cross compiled \
+                target with no compiler specified; consider setting CC_{}.",
+                env.target.to_uppercase().replace('-', "_")
+            )
+        }
+        panic!("Test C build failed with status {status}")
+    }
+    println!("test C build successful");
+
+    if !env.c_no_tests {
+        let mut run = Command::new(&out);
+        if let Some(runner) = &env.target_runner {
+            let args =
+                split_shell_args(&runner).unwrap_or_else(|e| panic!("failed to split CFLAGS: {e}"));
+            run = Command::new(&args[0]);
+            run.args(&args[1..]);
+            run.arg(&out);
+        }
+
+        println!("$ {run:?}");
+        let status = run.status().unwrap_or_else(|e| {
+            if env.target_runner.is_some() {
+                panic!(
+                    "Failed to launch runner: {e}. Is {} set correctly?",
+                    env.target_runner_env_name
+                )
+            }
+            panic!("Failed to launch binary at {out:?}: {e}")
+        });
+        if !status.success() {
+            if env.is_cross_compile {
+                let binfmt_misc = if cfg!(target_os = "linux") {
+                    "configure binfmt_misc, "
+                } else {
+                    ""
+                };
+                panic!(
+                    "Test binary executed with failure status {status}\n\
+                    Target {} cannot run tests on host {}. Set `{}` (recommended), \
+                    {binfmt_misc}or use the unstable `c-no-tests` feature (not advised).",
+                    env.target, env.host, env.target_runner_env_name
+                );
+            }
+            panic!("Test binary exited with failure status {status}");
+        }
+
+        println!("test target execution successful");
+    }
+
+    panic!();
 }
 
 fn get_version() -> (String, Option<u64>) {
@@ -1145,7 +1243,7 @@ impl Environment {
     }
 
     fn host_cc(&self) -> &OsStr {
-        self.host_cc.as_deref().unwrap_or(OsStr::new("cc"))
+        self.host_cc.as_deref().unwrap_or(OsStr::new(DEFAULT_CC))
     }
 
     fn add_c_vars_to_cmd(&self, cmd: &mut Command) {
@@ -1290,13 +1388,18 @@ fn make_and_check(env: &Environment, build_dir: &Path) {
     let mut make = Command::new("make");
     make.current_dir(build_dir).arg("-j").arg(&env.jobs);
     execute(make);
-    if !env.c_no_tests && !env.is_cross_compile {
+    if !env.c_no_tests {
         let mut make_check = Command::new("make");
         make_check
             .current_dir(build_dir)
             .arg("-j")
             .arg(&env.jobs)
             .arg("check");
+
+        if let Some(runner) = &env.target_runner {
+            make_check.env("LOG_COMPILER", runner);
+        }
+
         execute(make_check);
     }
 }
@@ -1381,6 +1484,52 @@ fn write_flush(writer: &mut BufWriter<File>, buf: &str, name: &Path) {
         .unwrap_or_else(|_| panic!("Cannot write to: {name:?}"));
 }
 
+/// Attempt to split quoted shell arguments using `xargs`. Uses `xargs` to save
+/// a `shlex` dependency which will most likely be available (only unix-y
+/// targets are supported).
+///
+/// The result should be split by `\n`.
+fn split_shell_args(input: &OsStr) -> Result<Vec<OsString>, io::Error> {
+    let mut xargs = Command::new("xargs");
+    let xargs = xargs
+        .arg("-n1")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped());
+    println!("$ {xargs:?}");
+    let mut child = xargs.spawn()?;
+    let mut stdin = child.stdin.take().expect("stdin is piped");
+    stdin.write_all(input.as_encoded_bytes())?;
+    let out = child.wait_with_output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("xargs exited with failure status {}", out.status),
+        ));
+    }
+    // We need `OsString`s to pass to `Command`s. On Unix we can do this, on
+    // other platforms we need to hope for UTF-8.
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let ret = out
+            .stdout
+            .split(|b| *b == b'\n')
+            .map(|line| OsStr::from_bytes(line).to_owned())
+            .collect();
+        Ok(ret)
+    }
+    #[cfg(not(unix))]
+    {
+        match std::str::from_utf8(&out.stdout) {
+            Ok(s) => Ok(s.lines().map(|line| OsString::from(line)).collect()),
+            Err(e) => Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("non-utf-8 output: {e}"),
+            )),
+        }
+    }
+}
+
 fn system_cache_dir() -> Option<PathBuf> {
     #[cfg(target_os = "windows")]
     {
@@ -1440,12 +1589,22 @@ fn compilation_target_allowed(host: &str, target: &str) -> bool {
         return false;
     }
 
+    cross_target_is_native(host, target)
+}
+
+/// True if binaries for `target` can be built with `host`'s tools and be run on
+/// the host.
+fn cross_target_is_native(host: &str, target: &str) -> bool {
+    if host == target {
+        return true;
+    }
+
     // Allow cross compiling less featured x86 targets on more
     // featured x86 hosts, as this is a simple `-m32` or `-march`
     // switch in GMP compilation.
-    let allowed_cross = [("x86_64", "i586"), ("x86_64", "i686"), ("i686", "i586")];
+    let map = [("x86_64", "i586"), ("x86_64", "i686"), ("i686", "i586")];
 
-    for (host_arch, target_arch) in allowed_cross {
+    for (host_arch, target_arch) in map {
         if host.starts_with(host_arch)
             && target.starts_with(target_arch)
             && host[host_arch.len()..] == target[target_arch.len()..]
