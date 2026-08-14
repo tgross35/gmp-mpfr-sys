@@ -63,6 +63,7 @@ struct Environment {
     // Build environment
     rustc: OsString,
     host_cc: OsString,
+    target_cc_build: cc::Build,
     target_cc: OsString,
     target_cflags: OsString,
     target_ar: OsString,
@@ -159,6 +160,7 @@ fn main() {
         target,
 
         rustc,
+        target_cc_build,
         host_cc,
         target_cc,
         target_cflags,
@@ -333,6 +335,9 @@ fn compile_libs(env: &Environment) {
         mpfr: compile_mpfr,
         mpc: compile_mpc,
     } = need_compile(env, &gmp_ah, &mpfr_ah, &mpc_ah);
+    if compile_gmp || compile_mpfr || compile_mpc {
+        pre_build_check(env);
+    }
     if compile_gmp {
         check_for_msvc(env);
         remove_dir_or_panic(&env.build_dir);
@@ -370,6 +375,33 @@ fn compile_libs(env: &Environment) {
             .unwrap_or_else(|e| panic!("{}", e));
     }
     write_link_info(env, mpfr_ah.is_some(), mpc_ah.is_some());
+}
+
+/// The output from an invalid runner comes after spending time on a full build,
+/// and can be hidden in Make output. Do our own early build+run test to present
+/// errors in a nicer way.
+fn pre_build_check(env: &Environment) {
+    let mut build = env.target_cc_build.get_compiler().to_command();
+    let out = env.out_dir.join("build-check");
+    build
+        .arg(env.src_dir.join("src/build-check.c"))
+        .arg("-o")
+        .arg(&out);
+    println!("$ {build:?}");
+    let status = build
+        .status()
+        .unwrap_or_else(|e| panic!("Failed to launch a C compiler: {e}. Consider setting CC."));
+    if !status.success() {
+        if env.is_cross_compile {
+            panic!(
+                "Test C build failed with status {status}. This is a cross compiled \
+                target; ensure CC_{} is set if needed.",
+                env.target.to_uppercase().replace('-', "_")
+            )
+        }
+        panic!("Test C build failed with status {status}")
+    }
+    println!("test C build successful");
 }
 
 fn get_version() -> (String, Option<u64>) {
