@@ -55,6 +55,7 @@ enum TargetEnv {
 
 struct Environment {
     // Targets
+    host: String,
     target: String,
     autoconf_target: String,
     is_cross_compile: bool,
@@ -68,6 +69,8 @@ struct Environment {
     target_cflags: OsString,
     target_ar: OsString,
     target_ld: Option<OsString>,
+    target_runner: Option<OsString>,
+    target_runner_env_name: String,
     jobs: OsString,
 
     // Paths
@@ -104,6 +107,11 @@ fn main() {
     let target_cc = target_cc_tool.path().as_os_str().to_owned();
     let target_cflags = target_cc_tool.cflags_env();
     let target_ar = target_ar_tool.get_program().to_owned();
+    let target_runner_env_name = format!(
+        "CARGO_TARGET_{}_RUNNER",
+        target.to_uppercase().replace("-", "_")
+    );
+    let target_runner = get_env_os(&target_runner_env_name);
 
     let host_compiler = host_cc_build.get_compiler();
     let host_cc = host_compiler.path().as_os_str().to_owned();
@@ -154,6 +162,7 @@ fn main() {
         }
     }
     let env = Environment {
+        host,
         target_env,
         is_cross_compile: cross_target.is_some(),
         autoconf_target: get_autoconf_target(&target),
@@ -166,13 +175,15 @@ fn main() {
         target_cflags,
         target_ar,
         target_ld: get_env_os("RUSTC_LINKER"),
+        target_runner,
+        target_runner_env_name,
         jobs: cargo_env("NUM_JOBS"),
 
         src_dir,
-        out_dir: out_dir.clone(),
         lib_dir: out_dir.join("lib"),
         include_dir: out_dir.join("include"),
         build_dir: out_dir.join("build"),
+        out_dir,
         cache_dir,
 
         c_no_tests,
@@ -402,6 +413,46 @@ fn pre_build_check(env: &Environment) {
         panic!("Test C build failed with status {status}")
     }
     println!("test C build successful");
+
+    if !env.c_no_tests {
+        let mut run = Command::new(&out);
+        if let Some(runner) = &env.target_runner {
+            let args = split_shell_args(&runner)
+                .unwrap_or_else(|| panic!("failed to split {}", env.target_runner_env_name));
+            run = Command::new(&args[0]);
+            run.args(&args[1..]);
+            run.arg(&out);
+        }
+
+        println!("$ {run:?}");
+        let status = run.status().unwrap_or_else(|e| {
+            if env.target_runner.is_some() {
+                panic!(
+                    "Failed to launch runner: {e}. Is {} set correctly?",
+                    env.target_runner_env_name
+                )
+            }
+            panic!("Failed to launch binary at {out:?}: {e}")
+        });
+        if !status.success() {
+            if env.is_cross_compile {
+                let binfmt_misc = if cfg!(target_os = "linux") {
+                    "configure binfmt_misc, "
+                } else {
+                    ""
+                };
+                panic!(
+                    "Test binary executed with failure status {status}\n\
+                    Target {} cannot run tests on host {}. Set `{}` (recommended), \
+                    {binfmt_misc}or use the unstable `c-no-tests` feature (not advised).",
+                    env.target, env.host, env.target_runner_env_name
+                );
+            }
+            panic!("Test binary exited with failure status {status}");
+        }
+
+        println!("test target execution successful");
+    }
 }
 
 fn get_version() -> (String, Option<u64>) {
@@ -1289,13 +1340,19 @@ fn make_and_check(env: &Environment, build_dir: &Path) {
     let mut make = Command::new("make");
     make.current_dir(build_dir).arg("-j").arg(&env.jobs);
     execute(make);
-    if !env.c_no_tests && !env.is_cross_compile {
+    if !env.c_no_tests {
         let mut make_check = Command::new("make");
         make_check
             .current_dir(build_dir)
             .arg("-j")
             .arg(&env.jobs)
             .arg("check");
+
+        if let Some(runner) = &env.target_runner {
+            // LOG_COMPILER is used as a launcher for automake tests.
+            make_check.env("LOG_COMPILER", runner);
+        }
+
         execute(make_check);
     }
 }
@@ -1439,12 +1496,22 @@ fn compilation_target_allowed(host: &str, target: &str) -> bool {
         return false;
     }
 
+    cross_target_is_native(host, target)
+}
+
+/// True if binaries for `target` can be built with `host`'s tools and be run on
+/// the host.
+fn cross_target_is_native(host: &str, target: &str) -> bool {
+    if host == target {
+        return true;
+    }
+
     // Allow cross compiling less featured x86 targets on more
     // featured x86 hosts, as this is a simple `-m32` or `-march`
     // switch in GMP compilation.
-    let allowed_cross = [("x86_64", "i586"), ("x86_64", "i686"), ("i686", "i586")];
+    let map = [("x86_64", "i586"), ("x86_64", "i686"), ("i686", "i586")];
 
-    for (host_arch, target_arch) in allowed_cross {
+    for (host_arch, target_arch) in map {
         if host.starts_with(host_arch)
             && target.starts_with(target_arch)
             && host[host_arch.len()..] == target[target_arch.len()..]
@@ -1454,6 +1521,26 @@ fn compilation_target_allowed(host: &str, target: &str) -> bool {
     }
 
     false
+}
+
+fn split_shell_args(s: &OsStr) -> Option<Vec<OsString>> {
+    // `if true` avoids unused warnings on the rest
+    #[cfg(unix)]
+    if true {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::ffi::OsStringExt;
+        let ret = shlex::bytes::split(s.as_bytes())?
+            .into_iter()
+            .map(OsString::from_vec)
+            .collect();
+        return Some(ret);
+    }
+
+    let s = s
+        .to_str()
+        .unwrap_or_else(|| panic!("on non-unix platforms, `OsStr`s must be valid UTF-8"));
+    let ret = shlex::split(s)?.into_iter().map(OsString::from).collect();
+    Some(ret)
 }
 
 // prints part of the header

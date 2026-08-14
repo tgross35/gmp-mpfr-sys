@@ -43,3 +43,4 @@ version = "0.61"
 
 [build-dependencies]
 cc = "1.4.3"
+shlex = "2.0.1"
