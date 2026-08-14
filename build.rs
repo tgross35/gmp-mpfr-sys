@@ -47,7 +47,7 @@ const MPFR_VER: (i32, i32, i32) = (4, 2, 2);
 const MPC_VER: (i32, i32, i32) = (1, 4, 1);
 
 #[derive(Clone, Copy, PartialEq)]
-enum Target {
+enum TargetEnv {
     Mingw,
     Msvc,
     Other,
@@ -56,7 +56,7 @@ enum Target {
 struct Environment {
     rustc: OsString,
     c_compiler: OsString,
-    target: Target,
+    target_env: TargetEnv,
     cross_target: Option<String>,
     c_no_tests: bool,
     src_dir: PathBuf,
@@ -79,30 +79,26 @@ fn main() {
     let host = cargo_env("HOST")
         .into_string()
         .expect("env var HOST having sensible characters");
-    let raw_target = cargo_env("TARGET")
+    let target = cargo_env("TARGET")
         .into_string()
         .expect("env var TARGET having sensible characters");
 
     let force_cross = there_is_env("CARGO_FEATURE_FORCE_CROSS");
-    if !force_cross && !compilation_target_allowed(&host, &raw_target) {
+    if !force_cross && !compilation_target_allowed(&host, &target) {
         panic!(
-            "Cross compilation from {host} to {raw_target} not supported! \
+            "Cross compilation from {host} to {target} not supported! \
              Use the `force-cross` feature to cross compile anyway."
         );
     }
 
-    let target = if raw_target.contains("-windows-msvc") {
-        Target::Msvc
-    } else if raw_target.contains("-windows-gnu") {
-        Target::Mingw
+    let target_env = if target.contains("-windows-msvc") {
+        TargetEnv::Msvc
+    } else if target.contains("-windows-gnu") {
+        TargetEnv::Mingw
     } else {
-        Target::Other
+        TargetEnv::Other
     };
-    let cross_target = if host == raw_target {
-        None
-    } else {
-        Some(raw_target)
-    };
+    let cross_target = if host == target { None } else { Some(target) };
 
     let c_no_tests = there_is_env("CARGO_FEATURE_C_NO_TESTS");
 
@@ -115,16 +111,18 @@ fn main() {
 
     let use_system_libs = there_is_env("CARGO_FEATURE_USE_SYSTEM_LIBS");
     if use_system_libs {
-        match target {
-            Target::Msvc => panic!("the use-system-libs feature is not supported on this target"),
-            Target::Mingw => mingw_pkg_config_libdir_or_panic(),
+        match target_env {
+            TargetEnv::Msvc => {
+                panic!("the use-system-libs feature is not supported on this target")
+            }
+            TargetEnv::Mingw => mingw_pkg_config_libdir_or_panic(),
             _ => {}
         }
     }
     let env = Environment {
         rustc,
         c_compiler,
-        target,
+        target_env,
         cross_target,
         c_no_tests,
         src_dir,
@@ -1111,7 +1109,7 @@ fn get_env_os(name: &str) -> Option<OsString> {
 }
 
 fn check_for_msvc(env: &Environment) {
-    if env.target == Target::Msvc {
+    if env.target_env == TargetEnv::Msvc {
         panic!("Windows MSVC target is not supported (linking would fail)");
     }
 }
