@@ -54,9 +54,10 @@ enum TargetEnv {
 }
 
 struct Environment {
-    // Target
+    // Targets
+    target: String,
+    is_cross_compile: bool,
     target_env: TargetEnv,
-    cross_target: Option<String>,
 
     // Build environment
     rustc: OsString,
@@ -120,7 +121,11 @@ fn main() {
     } else {
         TargetEnv::Other
     };
-    let cross_target = if host == target { None } else { Some(target) };
+    let cross_target = if host == target {
+        None
+    } else {
+        Some(target.as_str())
+    };
 
     let c_no_tests = there_is_env("CARGO_FEATURE_C_NO_TESTS");
 
@@ -132,7 +137,7 @@ fn main() {
         &target_cc,
         &target_cflags,
         &host,
-        cross_target.as_deref(),
+        cross_target,
         &version_prefix,
     );
 
@@ -148,7 +153,8 @@ fn main() {
     }
     let env = Environment {
         target_env,
-        cross_target,
+        is_cross_compile: cross_target.is_some(),
+        target,
 
         rustc,
         host_cc,
@@ -680,8 +686,8 @@ fn build_gmp(env: &Environment, lib: &Path, header: &Path) {
     let mut conf = Command::new("../gmp-src/configure");
     conf.current_dir(&build_dir);
     conf.args(["--enable-fat", "--disable-shared", "--with-pic"]);
-    if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.args(["--host", get_actual_cross_target(cross_target)]);
+    if env.is_cross_compile {
+        conf.args(["--host", get_actual_cross_target(&env.target)]);
     }
     env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
@@ -973,8 +979,8 @@ fn build_mpfr(env: &Environment, lib: &Path, header: &Path) {
         "--with-gmp-build=../gmp-build",
         "--with-pic",
     ]);
-    if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.args(["--host", get_actual_cross_target(cross_target)]);
+    if env.is_cross_compile {
+        conf.args(["--host", get_actual_cross_target(&env.target)]);
     }
     execute(conf);
 
@@ -1008,8 +1014,8 @@ fn build_mpc(env: &Environment, lib: &Path, header: &Path) {
         "--with-gmp-lib=../gmp-build/.libs",
         "--with-pic",
     ]);
-    if let Some(cross_target) = env.cross_target.as_ref() {
-        conf.args(["--host", get_actual_cross_target(cross_target)]);
+    if env.is_cross_compile {
+        conf.args(["--host", get_actual_cross_target(&env.target)]);
     }
     env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
@@ -1246,7 +1252,7 @@ fn make_and_check(env: &Environment, build_dir: &Path) {
     let mut make = Command::new("make");
     make.current_dir(build_dir).arg("-j").arg(&env.jobs);
     execute(make);
-    if !env.c_no_tests && env.cross_target.is_none() {
+    if !env.c_no_tests && !env.is_cross_compile {
         let mut make_check = Command::new("make");
         make_check
             .current_dir(build_dir)
