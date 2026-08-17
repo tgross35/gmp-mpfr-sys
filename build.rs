@@ -56,6 +56,7 @@ enum TargetEnv {
 struct Environment {
     // Targets
     target: String,
+    autoconf_target: String,
     is_cross_compile: bool,
     target_env: TargetEnv,
 
@@ -154,6 +155,7 @@ fn main() {
     let env = Environment {
         target_env,
         is_cross_compile: cross_target.is_some(),
+        autoconf_target: get_autoconf_target(&target),
         target,
 
         rustc,
@@ -671,10 +673,13 @@ fn should_save_cache(env: &Environment, mpfr: bool, mpc: bool) -> bool {
     true
 }
 
-fn get_actual_cross_target(cross_target: &str) -> &str {
+/// Turn Rust triples into targets that is recognized by the configure step.
+fn get_autoconf_target(cross_target: &str) -> String {
     match cross_target {
-        "x86_64-pc-windows-gnu" => "x86_64-w64-mingw32",
-        _ => cross_target,
+        "x86_64-pc-windows-gnu" => "x86_64-w64-mingw32".to_owned(),
+        t if t.starts_with("riscv64") => format!("riscv64-{}", t.split_once("-").unwrap().1),
+        t if t.starts_with("riscv32") => format!("riscv32-{}", t.split_once("-").unwrap().1),
+        _ => cross_target.to_owned(),
     }
 }
 
@@ -687,7 +692,7 @@ fn build_gmp(env: &Environment, lib: &Path, header: &Path) {
     conf.current_dir(&build_dir);
     conf.args(["--enable-fat", "--disable-shared", "--with-pic"]);
     if env.is_cross_compile {
-        conf.args(["--host", get_actual_cross_target(&env.target)]);
+        conf.args(["--host", &env.autoconf_target]);
     }
     env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
@@ -980,7 +985,7 @@ fn build_mpfr(env: &Environment, lib: &Path, header: &Path) {
         "--with-pic",
     ]);
     if env.is_cross_compile {
-        conf.args(["--host", get_actual_cross_target(&env.target)]);
+        conf.args(["--host", &env.autoconf_target]);
     }
     execute(conf);
 
@@ -1015,7 +1020,7 @@ fn build_mpc(env: &Environment, lib: &Path, header: &Path) {
         "--with-pic",
     ]);
     if env.is_cross_compile {
-        conf.args(["--host", get_actual_cross_target(&env.target)]);
+        conf.args(["--host", &env.autoconf_target]);
     }
     env.add_c_vars_to_cmd(&mut conf);
     execute(conf);
